@@ -9,7 +9,8 @@ use tauri::AppHandle;
 use crate::db::{load_connection, AppState, DEFAULT_CASSANDRA_PORT};
 use crate::error::VeloxError;
 use crate::models::{
-    ColumnInfo, ConnectionInput, DatabaseInfo, QueryResult, TableInfo,
+    ColumnInfo, ConnectionInput, DatabaseInfo, QueryEditorColumn, QueryEditorTable, QueryResult,
+    TableInfo,
 };
 use crate::ssh_tunnel::SshTunnel;
 
@@ -294,5 +295,271 @@ impl DatabaseEngineOps for CassandraEngine {
             }
         }
         Ok(dbs)
+    }
+}
+
+// ── Agent (Veloxy) support ──────────────────────────────────────
+
+/// Splits CQL into top-level tokens, keeping quoted strings and identifiers
+/// whole. Returns `None` for an unterminated quote or a comment, which an
+/// agent query has no reason to contain.
+fn cql_tokens(cql: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = cql.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '\'' || c == '"' {
+            let start = i;
+            i += 1;
+            loop {
+                if i >= chars.len() {
+                    return None;
+                }
+                if chars[i] == c {
+                    // A doubled quote is an escaped quote inside the literal.
+                    if chars.get(i + 1) == Some(&c) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(chars[start..i].iter().collect());
+        } else if (c == '-' && chars.get(i + 1) == Some(&'-'))
+            || (c == '/' && matches!(chars.get(i + 1), Some('/') | Some('*')))
+        {
+            return None;
+        } else if c.is_alphanumeric() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            tokens.push(chars[start..i].iter().collect());
+        } else {
+            tokens.push(c.to_string());
+            i += 1;
+        }
+    }
+    Some(tokens)
+}
+
+/// Checks agent CQL and returns it ready to run: one SELECT (CQL SELECT never
+/// writes), with `LIMIT` added when missing so a full-table read cannot pull
+/// every row. `max_rows + 1` rows are requested so truncation is detectable.
+pub(crate) fn prepare_agent_cql(cql: &str, max_rows: usize) -> Result<String, String> {
+    let trimmed = cql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Err("The CQL query is empty.".to_string());
+    }
+    let tokens = cql_tokens(trimmed).ok_or_else(|| {
+        "Could not read the CQL: remove comments and close every quote.".to_string()
+    })?;
+    let first = tokens.first().map(|t| t.to_ascii_uppercase()).unwrap_or_default();
+    if first == "EXPLAIN" || first == "TRACING" {
+        return Err("CQL has no query plans. Run the SELECT with a LIMIT instead.".to_string());
+    }
+    if first != "SELECT" {
+        return Err(format!(
+            "Only read-only SELECT statements are allowed. Found {}.",
+            if first.is_empty() { "nothing".to_string() } else { first }
+        ));
+    }
+    if tokens.iter().any(|t| t == ";") {
+        return Err("Send one CQL statement at a time.".to_string());
+    }
+    let upper: Vec<String> = tokens.iter().map(|t| t.to_ascii_uppercase()).collect();
+    let has_limit = upper
+        .iter()
+        .enumerate()
+        .any(|(i, t)| t == "LIMIT" && (i == 0 || upper[i - 1] != "PARTITION"));
+    if has_limit {
+        return Ok(trimmed.to_string());
+    }
+    // LIMIT goes before a trailing ALLOW FILTERING.
+    let len = upper.len();
+    if len >= 2 && upper[len - 2] == "ALLOW" && upper[len - 1] == "FILTERING" {
+        let cut = trimmed.to_ascii_uppercase().rfind("ALLOW").unwrap_or(trimmed.len());
+        return Ok(format!(
+            "{} LIMIT {} {}",
+            trimmed[..cut].trim_end(),
+            max_rows + 1,
+            &trimmed[cut..]
+        ));
+    }
+    Ok(format!("{} LIMIT {}", trimmed, max_rows + 1))
+}
+
+/// Runs a query from [`prepare_agent_cql`] with a client-side time limit.
+pub(crate) async fn cassandra_agent_readonly(
+    app: &AppHandle,
+    state: &AppState,
+    connection_id: &str,
+    cql: &str,
+    max_rows: usize,
+    timeout_ms: u64,
+) -> Result<QueryResult, VeloxError> {
+    let limit = std::time::Duration::from_millis(timeout_ms);
+    tokio::time::timeout(
+        limit,
+        CassandraEngine.run_query(app, state, connection_id, cql, max_rows),
+    )
+    .await
+    .unwrap_or_else(|_| Err(VeloxError::Query(super::readonly::timeout_message(timeout_ms))))
+}
+
+/// Tables of the connection's keyspace (or every user keyspace) in one query,
+/// with partition and clustering keys, which decide what a WHERE can filter.
+pub(crate) async fn cassandra_catalog(
+    app: &AppHandle,
+    state: &AppState,
+    connection_id: &str,
+    max_tables: usize,
+    max_columns: usize,
+) -> Result<(Vec<QueryEditorTable>, bool, bool), VeloxError> {
+    let session = get_or_create_session(app, state, connection_id).await?;
+    let keyspace = load_connection(app, connection_id)?
+        .map(|c| c.database.trim().to_string())
+        .unwrap_or_default();
+    let query_res = session
+        .query_unpaged(
+            "SELECT keyspace_name, table_name, column_name, type, kind, position, clustering_order \
+             FROM system_schema.columns",
+            (),
+        )
+        .await
+        .map_err(|e| VeloxError::Query(format!("Cassandra error reading the catalog: {}", e)))?;
+
+    type ColumnRow = (String, String, String, String, String, i32, String);
+    let mut rows: Vec<ColumnRow> = Vec::new();
+    if let Ok(rows_res) = query_res.into_rows_result() {
+        if let Ok(iter) = rows_res.rows::<ColumnRow>() {
+            rows.extend(iter.flatten().filter(|r| {
+                if keyspace.is_empty() { !r.0.starts_with("system") } else { r.0 == keyspace }
+            }));
+        }
+    }
+    // Partition keys, then clustering keys (each by position), then the rest.
+    let kind_rank = |kind: &str| match kind {
+        "partition_key" => 0,
+        "clustering" => 1,
+        _ => 2,
+    };
+    rows.sort_by(|a, b| {
+        (a.0.as_str(), a.1.as_str(), kind_rank(&a.4), a.5, a.2.as_str())
+            .cmp(&(b.0.as_str(), b.1.as_str(), kind_rank(&b.4), b.5, b.2.as_str()))
+    });
+
+    let mut tables: Vec<QueryEditorTable> = Vec::new();
+    let mut keys: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let mut truncated_tables = false;
+    let mut truncated_columns = false;
+    for (ks, table, column, data_type, kind, _position, order) in rows {
+        let is_new = tables.last().map(|t| t.schema != ks || t.name != table).unwrap_or(true);
+        if is_new {
+            if tables.len() == max_tables {
+                truncated_tables = true;
+                break;
+            }
+            tables.push(QueryEditorTable {
+                schema: ks,
+                name: table,
+                columns: Vec::new(),
+                estimated_rows: None,
+                comment: None,
+            });
+            keys.push((Vec::new(), Vec::new()));
+        }
+        let (partition, clustering) = keys.last_mut().expect("pushed with the table");
+        let comment = match kind.as_str() {
+            "partition_key" => {
+                partition.push(column.clone());
+                Some("partition key".to_string())
+            }
+            "clustering" => {
+                clustering.push(column.clone());
+                Some(format!("clustering key {}", order.to_ascii_uppercase()))
+            }
+            "static" => Some("static".to_string()),
+            _ => None,
+        };
+        let table = tables.last_mut().expect("table pushed above");
+        if table.columns.len() == max_columns {
+            truncated_columns = true;
+            continue;
+        }
+        table.columns.push(QueryEditorColumn {
+            is_primary_key: Some(kind == "partition_key" || kind == "clustering"),
+            is_nullable: Some(kind != "partition_key" && kind != "clustering"),
+            name: column,
+            data_type,
+            comment,
+        });
+    }
+    for (table, (partition, clustering)) in tables.iter_mut().zip(keys) {
+        if partition.is_empty() {
+            continue;
+        }
+        let mut primary = format!("PRIMARY KEY (({})", partition.join(", "));
+        for column in &clustering {
+            primary.push_str(", ");
+            primary.push_str(column);
+        }
+        primary.push(')');
+        table.comment = Some(primary);
+    }
+    Ok((tables, truncated_tables, truncated_columns))
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::prepare_agent_cql;
+
+    #[test]
+    fn adds_a_limit_when_missing() {
+        assert_eq!(
+            prepare_agent_cql("SELECT * FROM ks.users WHERE id = 1;", 50).unwrap(),
+            "SELECT * FROM ks.users WHERE id = 1 LIMIT 51"
+        );
+        assert_eq!(
+            prepare_agent_cql("select * from t where a > 1 allow filtering", 9).unwrap(),
+            "select * from t where a > 1 LIMIT 10 allow filtering"
+        );
+        assert_eq!(
+            prepare_agent_cql("SELECT * FROM t LIMIT 5", 50).unwrap(),
+            "SELECT * FROM t LIMIT 5"
+        );
+        assert_eq!(
+            prepare_agent_cql("SELECT * FROM t PER PARTITION LIMIT 1", 50).unwrap(),
+            "SELECT * FROM t PER PARTITION LIMIT 1 LIMIT 51"
+        );
+    }
+
+    #[test]
+    fn rejects_everything_but_one_select() {
+        for cql in [
+            "INSERT INTO t (a) VALUES (1)",
+            "UPDATE t SET a = 1 WHERE k = 1",
+            "DELETE FROM t WHERE k = 1",
+            "TRUNCATE t",
+            "DROP TABLE t",
+            "BEGIN BATCH INSERT INTO t (a) VALUES (1); APPLY BATCH",
+            "SELECT * FROM t; DROP TABLE t",
+            "SELECT * FROM t -- comment",
+            "SELECT * FROM t WHERE a = 'unclosed",
+            "EXPLAIN SELECT * FROM t",
+        ] {
+            assert!(prepare_agent_cql(cql, 50).is_err(), "should reject {cql}");
+        }
+    }
+
+    #[test]
+    fn keeps_semicolons_and_keywords_inside_strings() {
+        assert!(prepare_agent_cql("SELECT * FROM t WHERE note = 'a; DROP TABLE t'", 50).is_ok());
+        assert!(prepare_agent_cql("SELECT * FROM t WHERE note = 'it''s -- fine'", 50).is_ok());
     }
 }

@@ -11,7 +11,8 @@ use crate::db::{
 };
 use crate::error::VeloxError;
 use crate::models::{
-    ColumnInfo, ConnectionInput, ConnectionSslMode, DatabaseEngine, DatabaseInfo, QueryResult, TableInfo,
+    ColumnInfo, ConnectionInput, ConnectionSslMode, DatabaseEngine, DatabaseInfo, ForeignKeyEdge,
+    IndexInfo, QueryEditorColumn, QueryEditorTable, QueryResult, TableInfo,
 };
 use crate::ssh_tunnel::SshTunnel;
 
@@ -378,6 +379,317 @@ impl DatabaseEngineOps for MssqlEngine {
         }
         Ok(databases)
     }
+}
+
+// ── Agent (Veloxy) support ──────────────────────────────────────
+
+/// Reads the first result set of `stream`, keeping at most `max_rows` rows and
+/// stopping as soon as one more arrives, so a large result is not pulled into
+/// memory. Returns the result and whether the stream was read to the end.
+async fn read_first_result(
+    stream: tiberius::QueryStream<'_>,
+    max_rows: usize,
+    elapsed_from: Instant,
+) -> Result<(QueryResult, bool), VeloxError> {
+    use futures_util::TryStreamExt;
+    let mut rows_stream = stream.into_row_stream();
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    let mut drained = true;
+    while let Some(row) = rows_stream
+        .try_next()
+        .await
+        .map_err(|e| VeloxError::Query(format!("MSSQL query error: {}", e)))?
+    {
+        if row.result_index() > 0 {
+            drained = false;
+            break;
+        }
+        if columns.is_empty() {
+            columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+        }
+        if rows.len() == max_rows {
+            truncated = true;
+            drained = false;
+            break;
+        }
+        let mut out = BTreeMap::new();
+        for (col, data) in row.cells() {
+            out.insert(col.name().to_string(), column_data_to_string(data));
+        }
+        rows.push(out);
+    }
+    let row_count = rows.len();
+    Ok((
+        QueryResult {
+            command_tag: (!columns.is_empty()).then_some(row_count as u64),
+            columns,
+            rows,
+            row_count,
+            execution_ms: elapsed_from.elapsed().as_millis(),
+            truncated,
+        },
+        drained,
+    ))
+}
+
+async fn run_batch(client: &mut Client<Compat<TcpStream>>, sql: &str) -> Result<(), VeloxError> {
+    client
+        .simple_query(sql)
+        .await
+        .map_err(|e| VeloxError::Query(format!("MSSQL query error: {}", e)))?
+        .into_results()
+        .await
+        .map_err(|e| VeloxError::Query(format!("MSSQL query error: {}", e)))?;
+    Ok(())
+}
+
+/// Runs agent SQL (already checked by the parser) on a fresh session inside a
+/// transaction that is always rolled back, so anything the parser missed is
+/// undone. When the result is cut short the session is closed instead, which
+/// rolls the transaction back on the server just the same. `explain` returns
+/// the estimated plan (SHOWPLAN_ALL) without running the query.
+pub(crate) async fn mssql_agent_readonly(
+    app: &AppHandle,
+    state: &AppState,
+    connection_id: &str,
+    sql: &str,
+    explain: bool,
+    max_rows: usize,
+    timeout_ms: u64,
+) -> Result<QueryResult, VeloxError> {
+    let cfg = get_or_create_mssql_config(app, state, connection_id).await?;
+    let run = async {
+        let mut client = connect_client(&cfg).await?;
+        if explain {
+            // SET SHOWPLAN_ALL must be alone in its batch; while it is on,
+            // statements are compiled and described, never executed.
+            run_batch(&mut client, "SET SHOWPLAN_ALL ON").await?;
+            let start = Instant::now();
+            let stream = client
+                .simple_query(sql)
+                .await
+                .map_err(|e| VeloxError::Query(format!("MSSQL plan error: {}", e)))?;
+            let (result, _) = read_first_result(stream, max_rows, start).await?;
+            return Ok(result);
+        }
+        run_batch(
+            &mut client,
+            "SET XACT_ABORT ON; SET LOCK_TIMEOUT 5000; \
+             SET TRANSACTION ISOLATION LEVEL READ COMMITTED; BEGIN TRANSACTION;",
+        )
+        .await?;
+        let start = Instant::now();
+        let stream = client
+            .simple_query(sql)
+            .await
+            .map_err(|e| VeloxError::Query(format!("MSSQL query error: {}", e)))?;
+        let (result, drained) = read_first_result(stream, max_rows, start).await?;
+        if drained {
+            run_batch(&mut client, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION").await?;
+        }
+        // Otherwise dropping the client closes the session, which rolls back.
+        Ok(result)
+    };
+    let limit = std::time::Duration::from_millis(timeout_ms);
+    tokio::time::timeout(limit, run)
+        .await
+        .unwrap_or_else(|_| Err(VeloxError::Query(super::readonly::timeout_message(timeout_ms))))
+}
+
+async fn mssql_rows(cfg: &MssqlConfig, sql: &str) -> Result<Vec<tiberius::Row>, VeloxError> {
+    let mut client = connect_client(cfg).await?;
+    let stream = client
+        .simple_query(sql)
+        .await
+        .map_err(|e| VeloxError::Query(format!("MSSQL catalog error: {}", e)))?;
+    stream
+        .into_first_result()
+        .await
+        .map_err(|e| VeloxError::Query(format!("MSSQL catalog error: {}", e)))
+}
+
+fn row_str(row: &tiberius::Row, idx: usize) -> String {
+    row.get::<&str, _>(idx).unwrap_or("").to_string()
+}
+
+/// Tables and columns in one query, with primary keys and row counts.
+pub(crate) async fn mssql_catalog(
+    app: &AppHandle,
+    state: &AppState,
+    connection_id: &str,
+    max_tables: usize,
+    max_columns: usize,
+) -> Result<(Vec<QueryEditorTable>, bool, bool), VeloxError> {
+    let cfg = get_or_create_mssql_config(app, state, connection_id).await?;
+    let rows = mssql_rows(
+        &cfg,
+        "SELECT s.name, t.name, c.name, ty.name, c.is_nullable, \
+                CAST(CASE WHEN pk.column_id IS NULL THEN 0 ELSE 1 END AS bit), \
+                CAST(ISNULL(p.rows, 0) AS bigint) \
+         FROM sys.tables t \
+         JOIN sys.schemas s ON s.schema_id = t.schema_id \
+         JOIN sys.columns c ON c.object_id = t.object_id \
+         JOIN sys.types ty ON ty.user_type_id = c.user_type_id \
+         LEFT JOIN (SELECT ic.object_id, ic.column_id FROM sys.indexes i \
+                    JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                    WHERE i.is_primary_key = 1) pk \
+           ON pk.object_id = c.object_id AND pk.column_id = c.column_id \
+         LEFT JOIN (SELECT object_id, SUM(rows) AS rows FROM sys.partitions \
+                    WHERE index_id IN (0, 1) GROUP BY object_id) p ON p.object_id = t.object_id \
+         WHERE t.is_ms_shipped = 0 \
+         ORDER BY s.name, t.name, c.column_id",
+    )
+    .await?;
+
+    let mut tables: Vec<QueryEditorTable> = Vec::new();
+    let mut truncated_tables = false;
+    let mut truncated_columns = false;
+    for row in &rows {
+        let schema = row_str(row, 0);
+        let name = row_str(row, 1);
+        let is_new = tables
+            .last()
+            .map(|t| t.schema != schema || t.name != name)
+            .unwrap_or(true);
+        if is_new {
+            if tables.len() == max_tables {
+                truncated_tables = true;
+                break;
+            }
+            tables.push(QueryEditorTable {
+                schema,
+                name,
+                columns: Vec::new(),
+                estimated_rows: row.get::<i64, _>(6),
+                comment: None,
+            });
+        }
+        let table = tables.last_mut().expect("table pushed above");
+        if table.columns.len() == max_columns {
+            truncated_columns = true;
+            continue;
+        }
+        table.columns.push(QueryEditorColumn {
+            name: row_str(row, 2),
+            data_type: row_str(row, 3),
+            comment: None,
+            is_nullable: row.get::<bool, _>(4),
+            is_primary_key: row.get::<bool, _>(5),
+        });
+    }
+    Ok((tables, truncated_tables, truncated_columns))
+}
+
+/// Foreign keys, one row per column pair.
+pub(crate) async fn mssql_foreign_keys(
+    app: &AppHandle,
+    state: &AppState,
+    connection_id: &str,
+) -> Result<Vec<ForeignKeyEdge>, VeloxError> {
+    let cfg = get_or_create_mssql_config(app, state, connection_id).await?;
+    let rows = mssql_rows(
+        &cfg,
+        "SELECT fs.name, ft.name, fc.name, ts.name, tt.name, tc.name, fk.name \
+         FROM sys.foreign_key_columns k \
+         JOIN sys.foreign_keys fk ON fk.object_id = k.constraint_object_id \
+         JOIN sys.tables ft ON ft.object_id = k.parent_object_id \
+         JOIN sys.schemas fs ON fs.schema_id = ft.schema_id \
+         JOIN sys.columns fc ON fc.object_id = k.parent_object_id AND fc.column_id = k.parent_column_id \
+         JOIN sys.tables tt ON tt.object_id = k.referenced_object_id \
+         JOIN sys.schemas ts ON ts.schema_id = tt.schema_id \
+         JOIN sys.columns tc ON tc.object_id = k.referenced_object_id AND tc.column_id = k.referenced_column_id \
+         ORDER BY fs.name, ft.name, fk.name, k.constraint_column_id",
+    )
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| ForeignKeyEdge {
+            from_schema: row_str(row, 0),
+            from_table: row_str(row, 1),
+            from_column: row_str(row, 2),
+            to_schema: row_str(row, 3),
+            to_table: row_str(row, 4),
+            to_column: row_str(row, 5),
+        })
+        .collect())
+}
+
+/// Indexes of one table, with key and included columns in order.
+pub(crate) async fn mssql_table_indexes(
+    app: &AppHandle,
+    state: &AppState,
+    connection_id: &str,
+    table_schema: &str,
+    table_name: &str,
+    max_indexes: usize,
+) -> Result<(Vec<IndexInfo>, bool), VeloxError> {
+    let cfg = get_or_create_mssql_config(app, state, connection_id).await?;
+    let sql = format!(
+        "SELECT i.name, i.is_unique, i.is_primary_key, i.has_filter, c.name, ic.is_included_column, \
+                i.type_desc \
+         FROM sys.indexes i \
+         JOIN sys.tables t ON t.object_id = i.object_id \
+         JOIN sys.schemas s ON s.schema_id = t.schema_id \
+         JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+         JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+         WHERE s.name = N'{}' AND t.name = N'{}' AND i.name IS NOT NULL \
+         ORDER BY i.name, ic.is_included_column, ic.key_ordinal, ic.index_column_id",
+        table_schema.replace('\'', "''"),
+        table_name.replace('\'', "''"),
+    );
+    let rows = mssql_rows(&cfg, &sql).await?;
+
+    struct Pending { name: String, unique: bool, primary: bool, partial: bool, kind: String, keys: Vec<String>, include: Vec<String> }
+    let mut pending: Vec<Pending> = Vec::new();
+    for row in &rows {
+        let name = row_str(row, 0);
+        if pending.last().map(|p| p.name != name).unwrap_or(true) {
+            pending.push(Pending {
+                name,
+                unique: row.get::<bool, _>(1).unwrap_or(false),
+                primary: row.get::<bool, _>(2).unwrap_or(false),
+                partial: row.get::<bool, _>(3).unwrap_or(false),
+                kind: row_str(row, 6),
+                keys: Vec::new(),
+                include: Vec::new(),
+            });
+        }
+        let current = pending.last_mut().expect("index pushed above");
+        if row.get::<bool, _>(5).unwrap_or(false) {
+            current.include.push(row_str(row, 4));
+        } else {
+            current.keys.push(row_str(row, 4));
+        }
+    }
+    let truncated = pending.len() > max_indexes;
+    let indexes = pending
+        .into_iter()
+        .take(max_indexes)
+        .map(|p| {
+            let mut definition = format!("{} {} ({})", p.kind, p.name, p.keys.join(", "));
+            if !p.include.is_empty() {
+                definition.push_str(&format!(" INCLUDE ({})", p.include.join(", ")));
+            }
+            IndexInfo {
+                index_schema: table_schema.to_string(),
+                index_name: p.name,
+                table_schema: table_schema.to_string(),
+                table_name: table_name.to_string(),
+                is_unique: p.unique,
+                is_primary: p.primary,
+                is_valid: true,
+                is_partial: p.partial,
+                definition,
+                index_bytes: 0,
+                idx_scan: 0,
+                idx_tup_read: 0,
+                idx_tup_fetch: 0,
+            }
+        })
+        .collect();
+    Ok((indexes, truncated))
 }
 
 #[cfg(test)]
