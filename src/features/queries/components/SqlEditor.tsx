@@ -551,6 +551,9 @@ export function SqlEditor({
 			<CodeMirror
 				ref={cmRef}
 				value={value}
+				// The wrapper div needs a definite height too, or the editor's
+				// height: 100% resolves to its content and .cm-scroller never scrolls.
+				className="h-full"
 				height="100%"
 				theme={isDark ? "dark" : "light"}
 				extensions={extensions}
