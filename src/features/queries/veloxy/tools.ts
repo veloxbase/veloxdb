@@ -4,13 +4,13 @@ import { z } from "zod";
 import { VELOXY_CHAT_CHART_TYPES } from "@/features/queries/veloxy/propose-chart";
 
 const sqlInput = z.object({
-	sql: z.string().min(1).describe("A single SQL statement"),
+	sql: z.string().min(1).describe("One read-only query in the connection's query language (see the system prompt)"),
 });
 
 export const searchSchemaTool = toolDefinition({
 	name: "search_schema",
 	description:
-		"Search the cached catalog for tables, columns, and foreign keys matching a keyword. Instant — does not query the live database. Call once per turn; do not describe many tables.",
+		"Search the cached catalog for tables (collections, key patterns), columns (fields), and foreign keys matching a keyword. Instant — does not query the live database. Call once per turn; do not describe many tables.",
 	inputSchema: z.object({
 		query: z.string().min(1).describe("Keywords from the user question (table or column names)"),
 	}),
@@ -94,7 +94,7 @@ export const describeTableTool = toolDefinition({
 export const runReadonlyTool = toolDefinition({
 	name: "run_readonly",
 	description:
-		"Execute a single read-only SELECT or EXPLAIN against the connected database. Writes are rejected. Results are capped to a small sample. Do not use this to list schema, foreign keys, or constraints — call search_schema instead.",
+		"Run one read-only query against the connected database, in its query language (SQL, CQL, a MongoDB JSON query or a Redis command; see the system prompt). Writes are rejected. Results are capped to a small sample. Do not use this to list schema — call search_schema instead.",
 	inputSchema: sqlInput,
 	outputSchema: z.object({
 		columns: z.array(z.string()),

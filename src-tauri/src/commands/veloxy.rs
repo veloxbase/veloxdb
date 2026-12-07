@@ -536,23 +536,40 @@ pub async fn veloxy_run_readonly(
 ) -> Result<crate::models::QueryResult, String> {
     let (connection_id, engine) = resolve_connection_engine(&app, &state, input.connection_id.clone()).await?;
     let sql = input.sql.trim().to_string();
-    let kind = check_agent_readonly_sql(&sql, engine)?;
     let max_query_rows = input
         .max_rows
         .unwrap_or(VELOXY_MAX_READONLY_ROWS)
         .min(VELOXY_MAX_CHART_ROWS);
-    engines::run_agent_readonly(
-        &app,
-        &state,
-        &connection_id,
-        engine,
-        &sql,
-        kind,
-        max_query_rows,
-        VELOXY_READONLY_TIMEOUT_MS,
-    )
-    .await
-    .map_err(|error| map_veloxy_query_error(error, VELOXY_READONLY_TIMEOUT_MS))
+    let timeout = VELOXY_READONLY_TIMEOUT_MS;
+    // Each query language has its own read-only check and runner.
+    let result = match engine {
+        DatabaseEngine::Cassandra | DatabaseEngine::Scylladb => {
+            let cql = engines::prepare_agent_cql(&sql, max_query_rows)?;
+            engines::cassandra_agent_readonly(&app, &state, &connection_id, &cql, max_query_rows, timeout).await
+        }
+        DatabaseEngine::Mongo => {
+            engines::mongo_agent_readonly(&app, &state, &connection_id, &sql, max_query_rows, timeout).await
+        }
+        DatabaseEngine::Redis => {
+            let args = engines::parse_agent_redis_command(&sql)?;
+            engines::redis_agent_readonly(&app, &state, &connection_id, args, max_query_rows, timeout).await
+        }
+        _ => {
+            let kind = check_agent_readonly_sql(&sql, engine)?;
+            engines::run_agent_readonly(
+                &app,
+                &state,
+                &connection_id,
+                engine,
+                &sql,
+                kind,
+                max_query_rows,
+                timeout,
+            )
+            .await
+        }
+    };
+    result.map_err(|error| map_veloxy_query_error(error, timeout))
 }
 
 #[cfg(test)]
@@ -835,6 +852,21 @@ mod tests {
             super::check_agent_readonly_sql(sql, DatabaseEngine::Postgres)
                 .unwrap_or_else(|error| panic!("should allow {sql}: {error}"));
         }
+    }
+
+    #[test]
+    fn agent_explain_parses_on_mssql_and_clickhouse() {
+        use crate::engines::AgentStatement;
+        assert_eq!(
+            super::check_agent_readonly_sql("EXPLAIN SELECT TOP 5 * FROM [dbo].[orders]", DatabaseEngine::Mssql),
+            Ok(AgentStatement::Explain)
+        );
+        assert_eq!(
+            super::check_agent_readonly_sql("EXPLAIN SELECT count() FROM events WHERE ts > now() - 3600", DatabaseEngine::Clickhouse),
+            Ok(AgentStatement::Explain)
+        );
+        assert!(super::check_agent_readonly_sql("INSERT INTO events VALUES (1)", DatabaseEngine::Clickhouse).is_err());
+        assert!(super::check_agent_readonly_sql("SELECT 1; DELETE FROM t", DatabaseEngine::Mssql).is_err());
     }
 
     #[test]

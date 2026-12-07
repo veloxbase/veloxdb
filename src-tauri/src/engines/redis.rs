@@ -5,7 +5,10 @@ use tauri::AppHandle;
 
 use crate::db::{build_redis_url, get_or_create_redis_client, AppState};
 use crate::error::VeloxError;
-use crate::models::{ColumnInfo, ConnectionInput, DatabaseInfo, QueryResult, TableInfo};
+use crate::models::{
+    ColumnInfo, ConnectionInput, DatabaseInfo, QueryEditorColumn, QueryEditorTable, QueryResult,
+    TableInfo,
+};
 
 use super::DatabaseEngineOps;
 
@@ -419,6 +422,204 @@ impl DatabaseEngineOps for RedisEngine {
     }
 }
 
+// ── Agent (Veloxy) support ──────────────────────────────────────
+
+/// Read-only commands an agent may run. Narrower than the editor's list:
+/// no KEYS (blocks the server on a large keyspace; SCAN does the same job),
+/// no blocking reads, and only the read subcommands of MEMORY / OBJECT / XINFO.
+const AGENT_READ_COMMANDS: &[&str] = &[
+    "PING", "TYPE", "EXISTS", "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME",
+    "SCAN", "RANDOMKEY", "DBSIZE",
+    "GET", "MGET", "GETRANGE", "STRLEN", "BITCOUNT", "BITPOS",
+    "HGET", "HMGET", "HGETALL", "HKEYS", "HVALS", "HLEN", "HEXISTS", "HRANDFIELD", "HSCAN", "HSTRLEN",
+    "LINDEX", "LRANGE", "LLEN", "LPOS",
+    "SMEMBERS", "SCARD", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SSCAN",
+    "ZCARD", "ZCOUNT", "ZLEXCOUNT", "ZMSCORE", "ZRANDMEMBER", "ZRANGE", "ZRANGEBYLEX",
+    "ZRANGEBYSCORE", "ZRANK", "ZREVRANGE", "ZREVRANGEBYLEX", "ZREVRANGEBYSCORE", "ZREVRANK",
+    "ZSCAN", "ZSCORE",
+    "XLEN", "XRANGE", "XREVRANGE", "XINFO",
+    "GEODIST", "GEOHASH", "GEOPOS", "GEOSEARCH",
+    "PFCOUNT", "INFO", "TIME", "MEMORY", "OBJECT",
+];
+
+/// Checks one agent command and returns its arguments.
+pub(crate) fn parse_agent_redis_command(input: &str) -> Result<Vec<String>, String> {
+    let lines: Vec<&str> = input
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let line = match lines.as_slice() {
+        [] => return Err("The Redis command is empty.".to_string()),
+        [line] => *line,
+        _ => return Err("Send one Redis command at a time.".to_string()),
+    };
+    let args = split_redis_args(line).map_err(|e| e.to_string())?;
+    let command = args.first().map(|a| a.to_ascii_uppercase()).unwrap_or_default();
+    let sub = args.get(1).map(|a| a.to_ascii_uppercase()).unwrap_or_default();
+    if command == "KEYS" {
+        return Err("KEYS can block the server; use SCAN 0 MATCH <pattern> COUNT 100 instead.".to_string());
+    }
+    if !AGENT_READ_COMMANDS.contains(&command.as_str()) {
+        return Err(format!(
+            "{} is not a read-only command an agent may run. Use read commands such as SCAN, TYPE, GET, HGETALL, LRANGE, ZRANGE or XRANGE.",
+            if command.is_empty() { "That".to_string() } else { command }
+        ));
+    }
+    let sub_ok = match command.as_str() {
+        "MEMORY" => matches!(sub.as_str(), "USAGE" | "STATS" | "DOCTOR"),
+        "OBJECT" => matches!(sub.as_str(), "ENCODING" | "FREQ" | "IDLETIME" | "REFCOUNT"),
+        "XINFO" => matches!(sub.as_str(), "STREAM" | "GROUPS" | "CONSUMERS"),
+        _ => true,
+    };
+    if !sub_ok {
+        return Err(format!("{} {} is not allowed for agents.", command, sub));
+    }
+    Ok(args)
+}
+
+/// Runs a command from [`parse_agent_redis_command`] with a time limit.
+pub(crate) async fn redis_agent_readonly(
+    app: &AppHandle,
+    state: &AppState,
+    connection_id: &str,
+    args: Vec<String>,
+    max_rows: usize,
+    timeout_ms: u64,
+) -> Result<QueryResult, VeloxError> {
+    let run = async {
+        let mut client = get_or_create_redis_client(app, state, connection_id).await?;
+        let started_at = Instant::now();
+        let command = args[0].to_ascii_uppercase();
+        let mut redis_command = redis::cmd(&command);
+        for arg in &args[1..] {
+            redis_command.arg(arg);
+        }
+        let value: redis::Value = redis_command
+            .query_async(&mut client)
+            .await
+            .map_err(|e| VeloxError::Query(format!("Redis {} failed: {}", command, e)))?;
+        Ok(redis_result_to_query_result(&command, value, started_at.elapsed().as_millis(), max_rows))
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), run)
+        .await
+        .unwrap_or_else(|_| Err(VeloxError::Query(super::readonly::timeout_message(timeout_ms))))
+}
+
+/// Turns a key into its pattern by replacing id-like segments with `*`, so
+/// `user:42:profile` and `user:7:profile` group as `user:*:profile`.
+fn key_pattern(key: &str) -> String {
+    let separator = if key.contains(':') { ':' } else if key.contains('.') { '.' } else { ':' };
+    key.split(separator)
+        .map(|segment| {
+            let digits = segment.chars().filter(|c| c.is_ascii_digit()).count();
+            let hexish = segment.len() >= 8 && segment.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+            let mostly_digits = digits == segment.len() || (segment.len() >= 4 && digits * 2 >= segment.len());
+            if !segment.is_empty() && (mostly_digits || hexish) {
+                "*".to_string()
+            } else {
+                segment.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(&separator.to_string())
+}
+
+/// Samples the keyspace with SCAN (never KEYS) and describes each key pattern:
+/// its type, an example key and, for hashes, the field names.
+pub(crate) async fn redis_key_catalog(
+    app: &AppHandle,
+    state: &AppState,
+    connection_id: &str,
+    max_patterns: usize,
+) -> Result<(Vec<QueryEditorTable>, bool), VeloxError> {
+    const SAMPLE_KEYS: usize = 2_000;
+    let mut client = get_or_create_redis_client(app, state, connection_id).await?;
+    let mut cursor: u64 = 0;
+    let mut sampled = 0usize;
+    let mut patterns: Vec<(String, String, i64)> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    loop {
+        let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("COUNT")
+            .arg(500)
+            .query_async(&mut client)
+            .await
+            .map_err(|e| VeloxError::Query(format!("Redis SCAN failed: {}", e)))?;
+        for key in keys {
+            sampled += 1;
+            let pattern = key_pattern(&key);
+            match index.get(&pattern) {
+                Some(&i) => patterns[i].2 += 1,
+                None => {
+                    index.insert(pattern.clone(), patterns.len());
+                    patterns.push((pattern, key, 1));
+                }
+            }
+        }
+        cursor = next;
+        if cursor == 0 || sampled >= SAMPLE_KEYS {
+            break;
+        }
+    }
+    let partial = cursor != 0;
+    patterns.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let truncated = patterns.len() > max_patterns || partial;
+    patterns.truncate(max_patterns);
+
+    let schema = crate::db::load_connection(app, connection_id)?
+        .map(|c| c.database)
+        .filter(|db| !db.trim().is_empty())
+        .unwrap_or_else(|| "0".to_string());
+    let mut tables = Vec::new();
+    for (pattern, example, count) in patterns {
+        let key_type: String = redis::cmd("TYPE")
+            .arg(&example)
+            .query_async(&mut client)
+            .await
+            .unwrap_or_else(|_| "unknown".to_string());
+        let column = |name: &str, data_type: &str| QueryEditorColumn {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            comment: None,
+            is_nullable: None,
+            is_primary_key: None,
+        };
+        let columns = match key_type.as_str() {
+            "hash" => {
+                let fields: Vec<String> = redis::cmd("HKEYS")
+                    .arg(&example)
+                    .query_async(&mut client)
+                    .await
+                    .unwrap_or_default();
+                fields.iter().take(30).map(|f| column(f, "string")).collect()
+            }
+            "list" => vec![column("index", "integer"), column("value", "string")],
+            "set" => vec![column("member", "string")],
+            "zset" => vec![column("member", "string"), column("score", "number")],
+            "stream" => vec![column("id", "string"), column("fields", "map")],
+            other => vec![column("value", other)],
+        };
+        let read_with = match key_type.as_str() {
+            "hash" => "HGETALL",
+            "list" => "LRANGE key 0 99",
+            "set" => "SSCAN key 0",
+            "zset" => "ZRANGE key 0 99 WITHSCORES",
+            "stream" => "XRANGE key - + COUNT 100",
+            _ => "GET",
+        };
+        tables.push(QueryEditorTable {
+            schema: schema.clone(),
+            name: pattern,
+            columns,
+            estimated_rows: Some(count),
+            comment: Some(format!("{} keys, e.g. {}; read with {}", key_type, example, read_with)),
+        });
+    }
+    Ok((tables, truncated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{redis_arg, redis_result_to_query_result, split_redis_args};
@@ -486,5 +687,25 @@ mod tests {
         );
         assert_eq!(result.row_count, 2);
         assert!(result.truncated);
+    }
+    #[test]
+    fn agent_commands_are_read_only_and_single() {
+        assert_eq!(
+            super::parse_agent_redis_command("HGETALL user:1").unwrap(),
+            vec!["HGETALL", "user:1"]
+        );
+        assert!(super::parse_agent_redis_command("MEMORY USAGE user:1").is_ok());
+        for cmd in ["SET a 1", "DEL a", "FLUSHDB", "KEYS *", "MEMORY PURGE", "EVAL 'x' 0",
+                    "XREAD BLOCK 0 STREAMS s $", "CONFIG SET x y", "GET a\nDEL a", ""] {
+            assert!(super::parse_agent_redis_command(cmd).is_err(), "should reject {cmd:?}");
+        }
+    }
+
+    #[test]
+    fn groups_keys_into_patterns() {
+        assert_eq!(super::key_pattern("user:42:profile"), "user:*:profile");
+        assert_eq!(super::key_pattern("session:9f8e7d6c-1a2b"), "session:*");
+        assert_eq!(super::key_pattern("config"), "config");
+        assert_eq!(super::key_pattern("cache.v2.home"), "cache.v2.home");
     }
 }

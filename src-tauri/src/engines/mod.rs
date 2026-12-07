@@ -13,6 +13,11 @@ mod sqlite;
 pub(crate) use readonly::AgentStatement;
 #[cfg(test)]
 pub(crate) use readonly::sqlite_readonly as readonly_sqlite_for_tests;
+pub(crate) use cassandra::{cassandra_agent_readonly, cassandra_catalog, prepare_agent_cql};
+pub(crate) use clickhouse::clickhouse_catalog;
+pub(crate) use mongo::mongo_agent_readonly;
+pub(crate) use mssql::{mssql_catalog, mssql_foreign_keys, mssql_table_indexes};
+pub(crate) use redis::{parse_agent_redis_command, redis_agent_readonly, redis_key_catalog};
 
 use tauri::AppHandle;
 
@@ -185,6 +190,25 @@ pub(crate) fn enforces_readonly_in_database(engine: DatabaseEngine) -> bool {
     )
 }
 
+/// The statement inside `EXPLAIN <statement>`. Engines whose plan syntax is
+/// not `EXPLAIN` (SQL Server) or that take plan options (ClickHouse) rebuild
+/// it from this; options such as ANALYZE are refused there.
+fn explained_statement(sql: &str) -> Result<&str, VeloxError> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let rest = trimmed
+        .get(..7)
+        .filter(|head| head.eq_ignore_ascii_case("EXPLAIN"))
+        .map(|_| trimmed[7..].trim_start())
+        .ok_or_else(|| VeloxError::Validation("Expected EXPLAIN <query>.".to_string()))?;
+    let first = rest.split_whitespace().next().unwrap_or_default().to_ascii_uppercase();
+    if !matches!(first.as_str(), "SELECT" | "WITH" | "(") && !first.starts_with('(') {
+        return Err(VeloxError::Validation(
+            "Use plain EXPLAIN followed by a SELECT; plan options are not supported here.".to_string(),
+        ));
+    }
+    Ok(rest)
+}
+
 /// Runs agent (Veloxy, MCP) SQL that already passed
 /// `check_agent_readonly_sql`. Postgres, MySQL and SQLite run it so that the
 /// database itself refuses writes, with `timeout_ms` enforced by the server
@@ -218,11 +242,45 @@ pub(crate) async fn run_agent_readonly(
                 .await
                 .map_err(VeloxError::Query)
         }
-        _ => {
-            get_engine(engine)
-                .run_query(app, state, connection_id, sql, max_rows)
-                .await
+        DatabaseEngine::Clickhouse => {
+            let sql = match kind {
+                // `indexes = 1` shows which parts and granules the primary
+                // key and partition pruning skip, the main cost driver.
+                AgentStatement::Explain => format!("EXPLAIN indexes = 1\n{}", explained_statement(sql)?),
+                AgentStatement::Query => sql.to_string(),
+            };
+            clickhouse::clickhouse_agent_readonly(app, state, connection_id, &sql, max_rows, timeout_ms).await
         }
+        DatabaseEngine::Mssql | DatabaseEngine::Azuresql => {
+            let (sql, explain) = match kind {
+                AgentStatement::Explain => (explained_statement(sql)?, true),
+                AgentStatement::Query => (sql, false),
+            };
+            mssql::mssql_agent_readonly(app, state, connection_id, sql, explain, max_rows, timeout_ms).await
+        }
+        _ => {
+            let limit = std::time::Duration::from_millis(timeout_ms);
+            tokio::time::timeout(
+                limit,
+                get_engine(engine).run_query(app, state, connection_id, sql, max_rows),
+            )
+            .await
+            .unwrap_or_else(|_| Err(VeloxError::Query(readonly::timeout_message(timeout_ms))))
+        }
+    }
+}
+
+#[cfg(test)]
+mod agent_explain_tests {
+    use super::explained_statement;
+
+    #[test]
+    fn takes_the_statement_out_of_explain() {
+        assert_eq!(explained_statement("EXPLAIN SELECT 1;").unwrap(), "SELECT 1");
+        assert_eq!(explained_statement("explain  WITH x AS (SELECT 1) SELECT * FROM x").unwrap(),
+                   "WITH x AS (SELECT 1) SELECT * FROM x");
+        assert!(explained_statement("EXPLAIN ANALYZE SELECT 1").is_err());
+        assert!(explained_statement("SELECT 1").is_err());
     }
 }
 

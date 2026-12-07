@@ -44,6 +44,37 @@ pub(crate) async fn fetch_query_editor_metadata_for_connection(
     connection_id: &str,
     engine: DatabaseEngine,
 ) -> Result<QueryEditorMetadata, String> {
+    // One catalog query per database (not one per table), with the keys that
+    // decide whether a query is fast on each engine.
+    let bulk = match engine {
+        DatabaseEngine::Clickhouse => Some(
+            crate::engines::clickhouse_catalog(app, state, connection_id, MAX_EDITOR_TABLES as usize, MAX_EDITOR_COLUMNS_PER_TABLE as usize).await,
+        ),
+        DatabaseEngine::Mssql | DatabaseEngine::Azuresql => Some(
+            crate::engines::mssql_catalog(app, state, connection_id, MAX_EDITOR_TABLES as usize, MAX_EDITOR_COLUMNS_PER_TABLE as usize).await,
+        ),
+        DatabaseEngine::Cassandra | DatabaseEngine::Scylladb => Some(
+            crate::engines::cassandra_catalog(app, state, connection_id, MAX_EDITOR_TABLES as usize, MAX_EDITOR_COLUMNS_PER_TABLE as usize).await,
+        ),
+        _ => None,
+    };
+    match bulk {
+        Some(Ok((tables, truncated_tables, truncated_columns))) => {
+            return Ok(QueryEditorMetadata {
+                tables,
+                functions: Vec::new(),
+                enums: Vec::new(),
+                truncated_tables,
+                truncated_columns,
+                truncated_functions: false,
+            });
+        }
+        // A catalog the user cannot read (permissions, an old server) falls
+        // back to the per-table listing below.
+        Some(Err(error)) => log::warn!("Bulk catalog failed for {}: {}", connection_id, error),
+        None => {}
+    }
+
     if matches!(
         engine,
         DatabaseEngine::Clickhouse
@@ -275,11 +306,19 @@ pub(crate) async fn fetch_query_editor_metadata_for_connection(
             arg_types: vec![],
             return_type: "".to_string(),
         }).collect();
+        // Key patterns from a SCAN sample, so the agent sees what is stored.
+        let (tables, truncated_tables) = match crate::engines::redis_key_catalog(app, state, connection_id, 100).await {
+            Ok(found) => found,
+            Err(error) => {
+                log::warn!("Redis key sample failed for {}: {}", connection_id, error);
+                (Vec::new(), false)
+            }
+        };
         return Ok(QueryEditorMetadata {
-            tables: Vec::new(),
+            tables,
             functions,
             enums: Vec::new(),
-            truncated_tables: false,
+            truncated_tables,
             truncated_columns: false,
             truncated_functions: false,
         });

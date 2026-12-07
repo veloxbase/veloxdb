@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { chat, maxIterations } from "@tanstack/ai";
 import type { ChatFetcher } from "@tanstack/ai-client";
+import type { StreamChunk } from "@tanstack/ai";
 import { createOpenRouterText } from "@tanstack/ai-openrouter";
 import { useChat } from "@tanstack/ai-react";
 
@@ -18,11 +19,14 @@ import {
 } from "@/features/queries/veloxy/metadata-cache";
 import { buildSchemaBrief } from "@/features/queries/veloxy/schema-brief";
 import { veloxySystemPrompt } from "@/features/queries/veloxy/system-prompt";
-import { veloxyServerTools } from "@/features/queries/veloxy/tool-impl";
+import { veloxyToolsForEngine } from "@/features/queries/veloxy/tool-impl";
+import {
+	startTurnDeadline,
+	turnLimits,
+	withTurnDeadline,
+} from "@/features/queries/veloxy/turn-deadline";
 
 const VELOXY_MAX_TOOL_ROUNDS = 6;
-/** Hard cap for one user turn (model stream + tools). Prevents 20-minute hangs. */
-const VELOXY_TURN_TIMEOUT_MS = 45_000;
 
 function loadSchemaBrief(connectionId: string): string | null {
 	const metadata = peekVeloxyMetadata(connectionId);
@@ -86,26 +90,28 @@ export function useVeloxyChat({
 
 	const fetcher = useCallback<ChatFetcher>(async ({ messages }, { signal }) => {
 		const current = ctxRef.current;
-		const abortController = new AbortController();
-		const onAbort = () => abortController.abort();
-		if (signal.aborted) onAbort();
-		else signal.addEventListener("abort", onAbort, { once: true });
-		const turnTimer = setTimeout(onAbort, VELOXY_TURN_TIMEOUT_MS);
-
 		if (!current.connectionId || !current.engine) {
-			clearTimeout(turnTimer);
 			throw new Error("Select a database connection first.");
 		}
 		const isLocal = isLocalAiEndpoint(current.baseUrl);
 		const provider = getAiProvider(useSettings.getState().veloxyProvider);
 		if (!isLocal && provider.requiresKey && !current.apiKey.trim()) {
-			clearTimeout(turnTimer);
 			throw new Error(`Add your ${provider.label} API key in Settings → Veloxy.`);
 		}
 		if (!current.model.trim()) {
-			clearTimeout(turnTimer);
 			throw new Error("Choose a Veloxy model in Settings.");
 		}
+
+		const abortController = new AbortController();
+		const onAbort = () => abortController.abort();
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+		// Stops a stalled turn without cutting off one that is still making progress.
+		let timedOut = false;
+		const deadline = startTurnDeadline(turnLimits(isLocal), () => {
+			timedOut = true;
+			abortController.abort();
+		});
 
 		const effectiveApiKey = current.apiKey.trim() || (isLocal ? "ollama" : "");
 		// The OpenRouter client speaks the OpenAI chat-completions protocol, so
@@ -127,7 +133,7 @@ export function useVeloxyChat({
 
 		const schemaBrief = loadSchemaBrief(current.connectionId);
 
-		return chat({
+		const stream = chat({
 			adapter,
 			messages,
 			systemPrompts: [
@@ -138,7 +144,7 @@ export function useVeloxyChat({
 					schemaBrief,
 				}),
 			],
-			tools: veloxyServerTools,
+			tools: veloxyToolsForEngine(current.engine),
 			context: {
 				connectionId: current.connectionId,
 				engine: current.engine,
@@ -146,7 +152,25 @@ export function useVeloxyChat({
 			},
 			abortController,
 			agentLoopStrategy: maxIterations(VELOXY_MAX_TOOL_ROUNDS),
-		});
+		}) as AsyncIterable<StreamChunk>;
+
+		return (async function* () {
+			try {
+				yield* withTurnDeadline(stream, deadline);
+			} catch (error) {
+				if (timedOut) {
+					throw new Error(
+						isLocal
+							? "Veloxy stopped: the local model stopped responding. Try a smaller model or a shorter question."
+							: "Veloxy stopped: the model stopped responding. Try again.",
+					);
+				}
+				throw error;
+			} finally {
+				deadline.clear();
+				signal.removeEventListener("abort", onAbort);
+			}
+		})();
 	}, []);
 
 	const persistence = useMemo(

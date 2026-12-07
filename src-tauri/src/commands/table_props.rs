@@ -459,7 +459,17 @@ pub async fn get_foreign_keys(
         return crate::commands::duckdb::duckdb_get_foreign_keys(app, state, Some(connection_id)).await;
     }
 
-    if engine == DatabaseEngine::Mongo || engine == DatabaseEngine::Redis {
+    if matches!(engine, DatabaseEngine::Mssql | DatabaseEngine::Azuresql) {
+        let mut edges = crate::engines::mssql_foreign_keys(&app, &state, &connection_id)
+            .await
+            .map_err(String::from)?;
+        edges.truncate(MAX_FOREIGN_KEY_ROWS as usize);
+        return Ok(edges);
+    }
+
+    // No foreign keys to read on these engines; answer "none" instead of
+    // sending them down the PostgreSQL path below.
+    if !matches!(engine, DatabaseEngine::Postgres) {
         return Ok(Vec::new());
     }
 
@@ -508,6 +518,15 @@ pub async fn get_table_indexes(
 ) -> Result<TableIndexesResult, String> {
     let (connection_id, engine) = resolve_connection_engine(&app, &state, input.connection_id.clone()).await?;
     let ctx = input.clone();
+
+    if matches!(engine, DatabaseEngine::Mssql | DatabaseEngine::Azuresql) {
+        let (indexes, truncated) = crate::engines::mssql_table_indexes(
+            &app, &state, &connection_id, &ctx.table_schema, &ctx.table_name, MAX_TABLE_INDEX_ROWS as usize,
+        )
+        .await
+        .map_err(String::from)?;
+        return Ok(TableIndexesResult { indexes, truncated });
+    }
 
     if engine == DatabaseEngine::Mysql {
         let pool = get_or_create_mysql_pool(&app, &state, &connection_id).await?;

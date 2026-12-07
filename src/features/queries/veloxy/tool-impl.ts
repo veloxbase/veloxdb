@@ -15,7 +15,10 @@ import {
 } from "@/features/queries/veloxy/metadata-cache";
 import { buildProposeChartResult } from "@/features/queries/veloxy/propose-chart";
 import { rankSchemaContext } from "@/features/queries/veloxy/schema-rank";
-import { assertVeloxySqlEngine } from "@/features/queries/veloxy/sql-engines";
+import {
+	veloxyEngineCapabilities,
+	veloxyUnavailableReason,
+} from "@/features/queries/veloxy/sql-engines";
 import {
 	describeTableTool,
 	explainSqlTool,
@@ -33,11 +36,23 @@ export type VeloxyToolContext = {
 
 function requireContext(context: { context: VeloxyToolContext }): VeloxyToolContext {
 	const current = context.context;
-	if (!current?.connectionId) {
+	if (!current?.connectionId || !current.engine) {
 		throw new Error("Select a database connection first.");
 	}
-	assertVeloxySqlEngine(current.engine);
 	return current;
+}
+
+/**
+ * The plan statement Veloxy sends. SQL Server and ClickHouse take a plain
+ * `EXPLAIN <query>`, which the backend turns into SHOWPLAN or
+ * `EXPLAIN indexes = 1`; the others use the editor's EXPLAIN form.
+ */
+export function buildAgentExplainSql(engine: DatabaseEngine, sql: string): string {
+	const trimmed = sql.trim().replace(/;\s*$/, "");
+	if (engine === "mssql" || engine === "azuresql" || engine === "clickhouse") {
+		return /^explain\b/i.test(trimmed) ? trimmed : `EXPLAIN ${trimmed}`;
+	}
+	return buildExplainSql(engine, trimmed, { analyze: false });
 }
 
 export const searchSchema = searchSchemaTool.server<VeloxyToolContext>(async (input, context) => {
@@ -97,18 +112,71 @@ function relatedForeignKeys(
 	);
 }
 
+type VeloxyIndex = {
+	name: string;
+	definition: string;
+	isPrimary: boolean;
+	isUnique: boolean;
+};
+
+/** Engines whose `get_table_indexes` reads real index definitions. */
+const INDEX_LOOKUP_TIMEOUT_MS = 5_000;
+const indexCache = new Map<string, VeloxyIndex[]>();
+
+/**
+ * The table's indexes, so index advice does not repeat what already exists.
+ * One cheap catalog query per table, cached for the session. `null` means
+ * they could not be read (unsupported engine, timeout, error).
+ */
+async function loadTableIndexes(
+	connectionId: string,
+	engine: DatabaseEngine,
+	schema: string,
+	name: string,
+): Promise<VeloxyIndex[] | null> {
+	if (!veloxyEngineCapabilities(engine).indexes) return null;
+	const key = `${connectionId}::${schema.toLowerCase()}.${name.toLowerCase()}`;
+	const cached = indexCache.get(key);
+	if (cached) return cached;
+	try {
+		const result = await withTimeout(
+			veloxDbRepository.getTableIndexes(connectionId, { schema, name, previewQuery: "" }),
+			INDEX_LOOKUP_TIMEOUT_MS,
+			"Index lookup",
+		);
+		const indexes = result.indexes.map((index) => ({
+			name: index.indexName,
+			definition: index.definition,
+			isPrimary: index.isPrimary,
+			isUnique: index.isUnique,
+		}));
+		indexCache.set(key, indexes);
+		return indexes;
+	} catch {
+		return null;
+	}
+}
+
+const INDEXES_UNKNOWN_NOTE =
+	"Indexes could not be read for this table; say so instead of assuming none exist.";
+
 function describeFromCatalog(
 	schema: string,
 	name: string,
 	catalogTable: QueryEditorTable,
 	metadata: QueryEditorMetadata | null,
 	foreignKeys: ForeignKeyEdge[],
+	indexes: VeloxyIndex[] | null,
 ) {
+	// A primary key column is unique on its own only when the key has one column.
+	const primaryKeyColumns = catalogTable.columns.filter((column) => column.isPrimaryKey).length;
 	return {
 		schema,
 		name,
 		estimatedRows: catalogTable.estimatedRows ?? null,
-		comment: catalogTable.comment ?? null,
+		comment: indexes
+			? (catalogTable.comment ?? null)
+			: [catalogTable.comment, INDEXES_UNKNOWN_NOTE].filter(Boolean).join(" "),
 		columns: catalogTable.columns.map((column) => {
 			const enumValues = enumValuesForType(metadata, column.dataType);
 			return {
@@ -116,24 +184,19 @@ function describeFromCatalog(
 				dataType: column.dataType,
 				isNullable: column.isNullable ?? true,
 				isPrimaryKey: column.isPrimaryKey ?? false,
-				isUnique: column.isPrimaryKey ?? false,
+				isUnique: Boolean(column.isPrimaryKey) && primaryKeyColumns === 1,
 				columnDefault: null,
 				comment: column.comment ?? null,
 				...(enumValues ? { enumValues } : {}),
 			};
 		}),
-		indexes: [] as Array<{
-			name: string;
-			definition: string;
-			isPrimary: boolean;
-			isUnique: boolean;
-		}>,
+		indexes: indexes ?? [],
 		foreignKeys: relatedForeignKeys(foreignKeys, schema, name),
 	};
 }
 
 export const describeTable = describeTableTool.server<VeloxyToolContext>(async (input, context) => {
-	const { connectionId } = requireContext(context);
+	const { connectionId, engine } = requireContext(context);
 	const schema = input.schema;
 	const name = (input.name ?? input.table ?? "").trim();
 	if (!name) {
@@ -149,7 +212,13 @@ export const describeTable = describeTableTool.server<VeloxyToolContext>(async (
 	const metadata = peekedMeta;
 	const catalogTable = findCatalogTable(metadata, schema, name);
 	if (catalogTable && catalogTable.columns.length > 0) {
-		return describeFromCatalog(schema, name, catalogTable, metadata, foreignKeys);
+		const indexes = await loadTableIndexes(
+			connectionId,
+			engine,
+			catalogTable.schema,
+			catalogTable.name,
+		);
+		return describeFromCatalog(schema, name, catalogTable, metadata, foreignKeys, indexes);
 	}
 
 	return {
@@ -194,7 +263,10 @@ export const runReadonly = runReadonlyTool.server<VeloxyToolContext>(async (inpu
 
 export const explainSql = explainSqlTool.server<VeloxyToolContext>(async (input, context) => {
 	const { connectionId, engine } = requireContext(context);
-	const planSql = buildExplainSql(engine, input.sql, { analyze: false });
+	if (!veloxyEngineCapabilities(engine).explain) {
+		throw new Error(veloxyUnavailableReason(engine, "explain"));
+	}
+	const planSql = buildAgentExplainSql(engine, input.sql);
 	const result = await withTimeout(
 		veloxDbRepository.veloxyRunReadonly({
 			connectionId,
@@ -212,7 +284,10 @@ export const explainSql = explainSqlTool.server<VeloxyToolContext>(async (input,
 });
 
 export const lintSql = lintSqlTool.server<VeloxyToolContext>(async (input, context) => {
-	const { connectionId } = requireContext(context);
+	const { connectionId, engine } = requireContext(context);
+	if (!veloxyEngineCapabilities(engine).lint) {
+		throw new Error(veloxyUnavailableReason(engine, "lint"));
+	}
 	const result = await withTimeout(
 		veloxDbRepository.lintSql({
 			connectionId,
@@ -232,7 +307,10 @@ export const lintSql = lintSqlTool.server<VeloxyToolContext>(async (input, conte
 });
 
 export const proposeChart = proposeChartTool.server<VeloxyToolContext>(async (input, context) => {
-	const { connectionId } = requireContext(context);
+	const { connectionId, engine } = requireContext(context);
+	if (!veloxyEngineCapabilities(engine).chart) {
+		throw new Error(veloxyUnavailableReason(engine, "chart"));
+	}
 	const result = await withTimeout(
 		veloxDbRepository.veloxyRunReadonly({
 			connectionId,
@@ -259,3 +337,17 @@ export const veloxyServerTools = [
 	lintSql,
 	proposeChart,
 ];
+
+/**
+ * Only the tools that work on `engine`, so the model is never offered one
+ * that can only fail. Each tool still refuses with a clear reason if called.
+ */
+export function veloxyToolsForEngine(engine: DatabaseEngine) {
+	const caps = veloxyEngineCapabilities(engine);
+	return veloxyServerTools.filter((tool) => {
+		if (tool === explainSql) return caps.explain;
+		if (tool === lintSql) return caps.lint;
+		if (tool === proposeChart) return caps.chart;
+		return true;
+	});
+}

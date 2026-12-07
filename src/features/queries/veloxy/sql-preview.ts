@@ -1,6 +1,6 @@
 import type { MessagePart, ToolCallPart } from "@tanstack/ai-client";
 
-const SQL_FENCE_RE = /```(?:sql|postgresql|postgres|mysql|sqlite|duckdb)\s*\r?\n([\s\S]*?)```/gi;
+const SQL_FENCE_RE = /```(?:sql|postgresql|postgres|mysql|sqlite|duckdb|tsql|clickhouse|cql|mongodb|mongo|redis)\s*\r?\n([\s\S]*?)```/gi;
 const SQL_TOOL_NAMES = new Set(["run_readonly", "explain_sql", "lint_sql", "propose_chart"]);
 
 export function isSqlLanguage(lang: string | null | undefined): boolean {
@@ -11,7 +11,13 @@ export function isSqlLanguage(lang: string | null | undefined): boolean {
 		normalized === "postgres" ||
 		normalized === "mysql" ||
 		normalized === "sqlite" ||
-		normalized === "duckdb"
+		normalized === "duckdb" ||
+		normalized === "tsql" ||
+		normalized === "clickhouse" ||
+		normalized === "cql" ||
+		normalized === "mongodb" ||
+		normalized === "mongo" ||
+		normalized === "redis"
 	);
 }
 

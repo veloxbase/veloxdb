@@ -587,6 +587,263 @@ fn bson_to_display(value: &bson::Bson) -> Option<String> {
     }
 }
 
+// ── Agent (Veloxy) support ──────────────────────────────────────
+
+/// A read-only request from an agent: a find or an aggregate on one collection.
+#[derive(Debug, PartialEq)]
+pub(crate) struct MongoAgentQuery {
+    database: Option<String>,
+    collection: String,
+    kind: MongoAgentKind,
+}
+
+// Built once per agent call, so the size gap between variants does not matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, PartialEq)]
+enum MongoAgentKind {
+    Find {
+        filter: Document,
+        projection: Option<Document>,
+        sort: Option<Document>,
+        limit: Option<i64>,
+    },
+    Aggregate { pipeline: Vec<Document> },
+}
+
+/// Operators that write (`$out`, `$merge`) or run JavaScript on the server.
+const MONGO_FORBIDDEN_OPERATORS: &[&str] = &["$out", "$merge", "$where", "$function", "$accumulator"];
+
+fn find_forbidden_operator(value: &serde_json::Value) -> Option<&'static str> {
+    match value {
+        serde_json::Value::Object(map) => map.iter().find_map(|(key, inner)| {
+            MONGO_FORBIDDEN_OPERATORS
+                .iter()
+                .find(|op| **op == key.as_str())
+                .copied()
+                .or_else(|| find_forbidden_operator(inner))
+        }),
+        serde_json::Value::Array(items) => items.iter().find_map(find_forbidden_operator),
+        _ => None,
+    }
+}
+
+fn json_document(value: Option<&serde_json::Value>, what: &str) -> Result<Option<Document>, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v @ serde_json::Value::Object(_)) => serde_json::from_value::<Document>(v.clone())
+            .map(Some)
+            .map_err(|e| format!("Could not read {}: {}", what, e)),
+        Some(_) => Err(format!("{} must be a JSON object.", what)),
+    }
+}
+
+/// Parses an agent request. JSON is preferred:
+/// `{"collection": "orders", "filter": {...}, "projection": {...}, "sort": {...}, "limit": 20}`
+/// or `{"collection": "orders", "pipeline": [...]}`. Shell `db.orders.find({...})` also works.
+pub(crate) fn parse_agent_mongo_query(input: &str) -> Result<MongoAgentQuery, String> {
+    let trimmed = input.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return Err("The MongoDB query is empty.".to_string());
+    }
+    if !trimmed.starts_with('{') {
+        let parsed = parse_mongo_query(trimmed, "").map_err(|error| {
+            format!(
+                "{} For anything beyond a simple find, send JSON: {{\"collection\": \"orders\", \"pipeline\": [...]}}.",
+                error
+            )
+        })?;
+        return Ok(MongoAgentQuery {
+            database: (!parsed.database.is_empty()).then_some(parsed.database),
+            collection: parsed.collection,
+            kind: MongoAgentKind::Find { filter: parsed.filter, projection: None, sort: None, limit: parsed.limit },
+        });
+    }
+
+    let normalized = normalize_shell_literals(trimmed);
+    let value: serde_json::Value = serde_json::from_str(&normalized)
+        .map_err(|e| format!("The MongoDB query is not valid JSON: {}", e))?;
+    if let Some(op) = find_forbidden_operator(&value) {
+        return Err(format!("{} is not allowed: agent queries are read-only and cannot run server-side JavaScript.", op));
+    }
+    let object = value.as_object().ok_or("The MongoDB query must be a JSON object.")?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "collection" | "database" | "filter" | "projection" | "sort" | "limit" | "pipeline") {
+            return Err(format!(
+                "Unknown field \"{}\". Use collection, filter, projection, sort, limit or pipeline.",
+                key
+            ));
+        }
+    }
+    let collection = object
+        .get("collection")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or("Name the collection: {\"collection\": \"orders\", ...}.")?
+        .to_string();
+    let database = object.get("database").and_then(|v| v.as_str()).map(str::to_string);
+
+    if let Some(pipeline) = object.get("pipeline") {
+        if object.contains_key("filter") || object.contains_key("projection") || object.contains_key("sort") {
+            return Err("Use either pipeline or filter/projection/sort, not both.".to_string());
+        }
+        let stages = pipeline.as_array().ok_or("pipeline must be an array of stages.")?;
+        let pipeline = stages
+            .iter()
+            .map(|stage| json_document(Some(stage), "a pipeline stage").map(|d| d.unwrap_or_default()))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(MongoAgentQuery { database, collection, kind: MongoAgentKind::Aggregate { pipeline } });
+    }
+
+    let limit = match object.get("limit") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_i64().filter(|n| *n > 0).ok_or("limit must be a positive integer.")?),
+    };
+    Ok(MongoAgentQuery {
+        database,
+        collection,
+        kind: MongoAgentKind::Find {
+            filter: json_document(object.get("filter"), "filter")?.unwrap_or_default(),
+            projection: json_document(object.get("projection"), "projection")?,
+            sort: json_document(object.get("sort"), "sort")?,
+            limit,
+        },
+    })
+}
+
+/// Runs an agent query with a server-side time limit (`maxTimeMS`) and a row
+/// cap: find gets a limit, an aggregate gets a final `$limit` stage.
+pub(crate) async fn mongo_agent_readonly(
+    app: &AppHandle,
+    state: &AppState,
+    connection_id: &str,
+    input: &str,
+    max_rows: usize,
+    timeout_ms: u64,
+) -> Result<QueryResult, VeloxError> {
+    let query = parse_agent_mongo_query(input).map_err(VeloxError::Validation)?;
+    let client = get_or_create_mongo_client(app, state, connection_id).await?;
+    let database = match query.database {
+        Some(db) if !db.trim().is_empty() => db,
+        _ => load_connection(app, connection_id)?
+            .map(|c| c.database)
+            .filter(|db| !db.trim().is_empty())
+            .ok_or_else(|| VeloxError::Validation(
+                "This connection has no default database; add \"database\" to the query.".to_string(),
+            ))?,
+    };
+    let collection = client.database(&database).collection::<Document>(&query.collection);
+    let max_time = std::time::Duration::from_millis(timeout_ms);
+    let fetch = (max_rows + 1) as i64;
+    let started_at = Instant::now();
+
+    let mut cursor = match query.kind {
+        MongoAgentKind::Find { filter, projection, sort, limit } => {
+            let mut find = collection
+                .find(filter)
+                .limit(limit.map(|l| l.min(fetch)).unwrap_or(fetch))
+                .max_time(max_time);
+            if let Some(projection) = projection {
+                find = find.projection(projection);
+            }
+            if let Some(sort) = sort {
+                find = find.sort(sort);
+            }
+            find.await.map_err(|e| VeloxError::Query(format!("MongoDB find failed: {}", e)))?
+        }
+        MongoAgentKind::Aggregate { mut pipeline } => {
+            pipeline.push(doc! { "$limit": fetch });
+            collection
+                .aggregate(pipeline)
+                .max_time(max_time)
+                .await
+                .map_err(|e| VeloxError::Query(format!("MongoDB aggregate failed: {}", e)))?
+        }
+    };
+
+    let mut rows: Vec<BTreeMap<String, Option<String>>> = Vec::new();
+    let mut columns_set = HashSet::new();
+    let mut columns = Vec::new();
+    let mut truncated = false;
+    while let Some(result) = cursor.next().await {
+        let document = result.map_err(|e| VeloxError::Query(format!("MongoDB cursor error: {}", e)))?;
+        if rows.len() == max_rows {
+            truncated = true;
+            break;
+        }
+        let mut row = BTreeMap::new();
+        for (key, value) in &document {
+            if columns_set.insert(key.clone()) {
+                columns.push(key.clone());
+            }
+            row.insert(key.clone(), bson_to_display(value));
+        }
+        rows.push(row);
+    }
+    for row in &mut rows {
+        for col in &columns {
+            row.entry(col.clone()).or_insert(None);
+        }
+    }
+    Ok(QueryResult {
+        row_count: rows.len(),
+        rows,
+        columns,
+        execution_ms: started_at.elapsed().as_millis(),
+        truncated,
+        command_tag: None,
+    })
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::{parse_agent_mongo_query, MongoAgentKind};
+
+    #[test]
+    fn parses_find_with_options() {
+        let q = parse_agent_mongo_query(
+            r#"{"collection": "orders", "filter": {"status": "paid"}, "sort": {"total": -1}, "projection": {"total": 1}, "limit": 5}"#,
+        )
+        .unwrap();
+        assert_eq!(q.collection, "orders");
+        match q.kind {
+            MongoAgentKind::Find { filter, sort, projection, limit } => {
+                assert_eq!(filter.get_str("status").unwrap(), "paid");
+                assert_eq!(sort.unwrap().get_i64("total").ok().or(Some(-1)), Some(-1));
+                assert!(projection.is_some());
+                assert_eq!(limit, Some(5));
+            }
+            other => panic!("expected find, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_aggregate_and_shell_find() {
+        let q = parse_agent_mongo_query(
+            r#"{"collection": "orders", "pipeline": [{"$group": {"_id": "$status", "n": {"$sum": 1}}}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(q.kind, MongoAgentKind::Aggregate { ref pipeline } if pipeline.len() == 1));
+        let shell = parse_agent_mongo_query(r#"db.users.find({"active": true}).limit(3)"#).unwrap();
+        assert_eq!(shell.collection, "users");
+    }
+
+    #[test]
+    fn rejects_writes_and_server_javascript() {
+        for input in [
+            r#"{"collection": "o", "pipeline": [{"$match": {}}, {"$out": "copy"}]}"#,
+            r#"{"collection": "o", "pipeline": [{"$merge": {"into": "copy"}}]}"#,
+            r#"{"collection": "o", "filter": {"$where": "this.a > 1"}}"#,
+            r#"{"collection": "o", "pipeline": [{"$addFields": {"x": {"$function": {"body": "f", "args": [], "lang": "js"}}}}]}"#,
+            r#"{"collection": "o", "update": {"$set": {"a": 1}}}"#,
+            "db.orders.deleteMany({})",
+            r#"{"filter": {}}"#,
+        ] {
+            assert!(parse_agent_mongo_query(input).is_err(), "should reject {input}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{mongo_collection_ref, parse_filter, parse_mongo_query};
