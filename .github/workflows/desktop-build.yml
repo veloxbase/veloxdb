@@ -133,6 +133,11 @@ jobs:
           echo "$requirement"
           # A certificate-based requirement is what keeps the Keychain from asking again after updates.
           echo "$requirement" | grep -q 'certificate root = H"'
+          # Hardened runtime would block DuckDB extensions, and only notarization needs it.
+          if codesign -dv "$app" 2>&1 | grep -q 'flags=.*runtime'; then
+            echo "Hardened runtime is on; set bundle.macOS.hardenedRuntime to false." >&2
+            exit 1
+          fi
 
       # Tauri also signs the dmg. macOS refuses to open a downloaded disk image
       # signed by a certificate Apple doesn't know ("Apple could not verify ..."),
