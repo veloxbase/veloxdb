@@ -134,6 +134,24 @@ jobs:
           # A certificate-based requirement is what keeps the Keychain from asking again after updates.
           echo "$requirement" | grep -q 'certificate root = H"'
 
+      # Tauri also signs the dmg. macOS refuses to open a downloaded disk image
+      # signed by a certificate Apple doesn't know ("Apple could not verify ..."),
+      # but opens an unsigned one and checks the app inside. Rewriting the image
+      # drops the dmg's signature and keeps the signed app as it is.
+      - name: Remove the dmg's signature
+        if: matrix.os == 'macos-latest' && env.APPLE_SIGNING_IDENTITY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg=$(find src-tauri/target/release/bundle/dmg -name '*.dmg' | head -1)
+          hdiutil convert "$dmg" -format UDZO -imagekey zlib-level=9 -o "$RUNNER_TEMP/unsigned.dmg"
+          mv "$RUNNER_TEMP/unsigned.dmg" "$dmg"
+          if codesign -dv "$dmg" 2>&1 | grep -q 'Signature'; then
+            echo "The dmg is still signed." >&2
+            exit 1
+          fi
+          hdiutil verify "$dmg"
+
       # Bundled libwayland-client shadows the host lib and makes WebKit abort (see #47, tauri-apps/tauri#16062)
       - name: Strip libwayland-client from AppImage
         if: matrix.os == 'ubuntu-latest'
