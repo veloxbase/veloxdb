@@ -77,6 +77,39 @@ jobs:
       - name: Install JavaScript dependencies
         run: pnpm install --frozen-lockfile
 
+      # Signs the macOS app with VeloxDB's own self-signed certificate. The
+      # Keychain remembers "Always Allow" by the app's signature: an ad-hoc
+      # signature changes with every build, so each update asked for the
+      # saved passwords again. This one stays the same across versions.
+      # It is not an Apple certificate, so the app is still not notarized.
+      # Without the secrets (pull requests from forks) the app stays ad-hoc.
+      - name: Import macOS signing certificate
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_CERTIFICATE" ]; then
+            echo "No signing certificate available; the app will be ad-hoc signed."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/veloxdb-signing.keychain-db"
+          keychain_password=$(openssl rand -hex 16)
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/veloxdb-codesign.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/veloxdb-codesign.p12" -k "$keychain" -f pkcs12 \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/veloxdb-codesign.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # Tauri passes this name straight to codesign.
+          echo "APPLE_SIGNING_IDENTITY=VeloxDB Code Signing" >> "$GITHUB_ENV"
+
       # Use `pnpm exec tauri` (not `pnpm run tauri:build -- …`): pnpm inserts `--`, which makes
       # Tauri forward flags to Cargo. Bash + ~/.cargo/env + ~/.cargo/bin first avoids a bad
       # `cargo` on PATH after rust-cache (macOS: rustup-init / metadata errors).
@@ -88,6 +121,41 @@ jobs:
           fi
           export PATH="${HOME}/.cargo/bin:${PATH}"
           pnpm exec tauri build -b "${{ matrix.bundles }}"
+
+      - name: Check macOS signature
+        if: matrix.os == 'macos-latest' && env.APPLE_SIGNING_IDENTITY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=src-tauri/target/release/bundle/macos/veloxdb.app
+          codesign --verify --strict --verbose=2 "$app"
+          requirement=$(codesign -d -r- "$app" 2>&1)
+          echo "$requirement"
+          # A certificate-based requirement is what keeps the Keychain from asking again after updates.
+          echo "$requirement" | grep -q 'certificate root = H"'
+          # Hardened runtime would block DuckDB extensions, and only notarization needs it.
+          if codesign -dv "$app" 2>&1 | grep -q 'flags=.*runtime'; then
+            echo "Hardened runtime is on; set bundle.macOS.hardenedRuntime to false." >&2
+            exit 1
+          fi
+
+      # Tauri also signs the dmg. macOS refuses to open a downloaded disk image
+      # signed by a certificate Apple doesn't know ("Apple could not verify ..."),
+      # but opens an unsigned one and checks the app inside. Rewriting the image
+      # drops the dmg's signature and keeps the signed app as it is.
+      - name: Remove the dmg's signature
+        if: matrix.os == 'macos-latest' && env.APPLE_SIGNING_IDENTITY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg=$(find src-tauri/target/release/bundle/dmg -name '*.dmg' | head -1)
+          hdiutil convert "$dmg" -format UDZO -imagekey zlib-level=9 -o "$RUNNER_TEMP/unsigned.dmg"
+          mv "$RUNNER_TEMP/unsigned.dmg" "$dmg"
+          if codesign -dv "$dmg" 2>&1 | grep -q 'Signature'; then
+            echo "The dmg is still signed." >&2
+            exit 1
+          fi
+          hdiutil verify "$dmg"
 
       # Bundled libwayland-client shadows the host lib and makes WebKit abort (see #47, tauri-apps/tauri#16062)
       - name: Strip libwayland-client from AppImage
