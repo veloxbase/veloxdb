@@ -10,8 +10,7 @@ use deadpool_postgres::{
 };
 use std::error::Error as StdError;
 use sqlx::{MySqlPool, SqlitePool};
-use tauri::AppHandle;
-use tauri_plugin_store::StoreExt;
+use tauri::{AppHandle, Manager};
 use tokio::sync::RwLock;
 use tokio_postgres::NoTls;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -27,6 +26,7 @@ use crate::engines::DatabaseEngineOps;
 use crate::ssh_tunnel::SshTunnel;
 use crate::credentials;
 
+use super::connection_file::{read_connection_entries, update_connection_entries, ConnectionEntries};
 use super::retry;
 
 use crate::error::VeloxError;
@@ -872,18 +872,32 @@ pub async fn resolve_connection_engine(
     Ok((connection_id, stored.engine))
 }
 
-pub fn list_connections(app: &AppHandle) -> Result<Vec<ConnectionSummary>, VeloxError> {
-    let store = app
-        .store(CONNECTION_STORE_PATH)
-        .map_err(|error| error.to_string())?;
+fn connection_file_path(app: &AppHandle) -> Result<std::path::PathBuf, VeloxError> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| VeloxError::Configuration(format!("App data directory: {error}")))?;
+    Ok(dir.join(CONNECTION_STORE_PATH))
+}
 
-    let mut connections = store
-        .entries()
+pub fn list_connections(app: &AppHandle) -> Result<Vec<ConnectionSummary>, VeloxError> {
+    let entries = read_connection_entries(&connection_file_path(app)?)?;
+    Ok(connection_summaries(entries))
+}
+
+/// Newest first. A record this version cannot read is left out of the list,
+/// not deleted, so the others still show and it stays in the file.
+fn connection_summaries(entries: ConnectionEntries) -> Vec<ConnectionSummary> {
+    let mut connections: Vec<StoredConnection> = entries
         .into_iter()
-        .map(|(_, value)| {
-            serde_json::from_value::<StoredConnection>(value).map_err(|error| error.to_string())
+        .filter_map(|(id, value)| match serde_json::from_value::<StoredConnection>(value) {
+            Ok(connection) => Some(connection),
+            Err(error) => {
+                log::warn!("Skipping saved connection {id} that could not be read: {error}");
+                None
+            }
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
 
     connections.sort_by(|left, right| {
         right
@@ -892,27 +906,18 @@ pub fn list_connections(app: &AppHandle) -> Result<Vec<ConnectionSummary>, Velox
             .then_with(|| left.name.cmp(&right.name))
     });
 
-    Ok(connections
+    connections
         .into_iter()
         .map(|connection| connection.summary())
-        .collect())
+        .collect()
 }
 
 pub fn persist_connection(app: &AppHandle, connection: &StoredConnection) -> Result<(), VeloxError> {
-    let store = app
-        .store(CONNECTION_STORE_PATH)
-        .map_err(|error| error.to_string())?;
-
-    let sanitized = connection.redacted();
-
-    store.set(
-        sanitized.id.clone(),
-        serde_json::to_value(&sanitized).map_err(|error| error.to_string())?,
-    );
-
-    store.save().map_err(|error| error.to_string())?;
-
-    Ok(())
+    let sanitized = serde_json::to_value(connection.redacted())?;
+    update_connection_entries(&connection_file_path(app)?, |entries| {
+        entries.insert(connection.id.clone(), sanitized);
+        Ok(())
+    })
 }
 
 pub fn persist_connection_with_password(
@@ -973,48 +978,39 @@ pub fn set_connection_allow_ai_tools(
     connection_id: &str,
     allowed: bool,
 ) -> Result<ConnectionSummary, VeloxError> {
-    let store = app
-        .store(CONNECTION_STORE_PATH)
-        .map_err(|error| error.to_string())?;
-    let value = store
-        .get(connection_id)
-        .ok_or_else(|| format!("Connection {} not found.", connection_id))?;
-    let mut stored: StoredConnection =
-        serde_json::from_value(value).map_err(|error| error.to_string())?;
-    if allowed && !crate::engines::enforces_readonly_in_database(stored.engine) {
-        return Err(VeloxError::Validation(
-            "AI tools work with PostgreSQL, MySQL, MariaDB and SQLite connections for now.".to_string(),
-        ));
-    }
-    stored.allow_ai_tools = allowed;
-    store.set(
-        connection_id.to_string(),
-        serde_json::to_value(&stored).map_err(|error| error.to_string())?,
-    );
-    store.save().map_err(|error| error.to_string())?;
-    Ok(stored.summary())
+    update_connection_entries(&connection_file_path(app)?, |entries| {
+        let value = entries
+            .get(connection_id)
+            .cloned()
+            .ok_or_else(|| format!("Connection {} not found.", connection_id))?;
+        let mut stored: StoredConnection = serde_json::from_value(value)?;
+        if allowed && !crate::engines::enforces_readonly_in_database(stored.engine) {
+            return Err(VeloxError::Validation(
+                "AI tools work with PostgreSQL, MySQL, MariaDB and SQLite connections for now.".to_string(),
+            ));
+        }
+        stored.allow_ai_tools = allowed;
+        entries.insert(connection_id.to_string(), serde_json::to_value(&stored)?);
+        Ok(stored.summary())
+    })
 }
 
 pub fn delete_connection_from_store(app: &AppHandle, connection_id: &str) -> Result<(), VeloxError> {
-    let store = app
-        .store(CONNECTION_STORE_PATH)
-        .map_err(|error| error.to_string())?;
-    store.delete(connection_id);
-    store.save().map_err(|error| error.to_string())?;
-    Ok(())
+    update_connection_entries(&connection_file_path(app)?, |entries| {
+        entries.remove(connection_id);
+        Ok(())
+    })
 }
 
 pub fn load_connection(
     app: &AppHandle,
     connection_id: &str,
 ) -> Result<Option<StoredConnection>, VeloxError> {
-    let store = app
-        .store(CONNECTION_STORE_PATH)
-        .map_err(|error| error.to_string())?;
+    let mut entries = read_connection_entries(&connection_file_path(app)?)?;
 
-    let mut connection: StoredConnection = match store
-        .get(connection_id)
-        .map(|value| serde_json::from_value::<StoredConnection>(value).map_err(|error| error.to_string()))
+    let mut connection: StoredConnection = match entries
+        .remove(connection_id)
+        .map(serde_json::from_value::<StoredConnection>)
         .transpose()?
     {
         Some(conn) => conn,
@@ -1516,5 +1512,27 @@ mod tests {
         let message = describe_pool_error(&PoolError::Timeout(TimeoutType::Create));
         assert!(message.contains("Timed out while establishing the connection"));
         assert!(message.contains("starting up"));
+    }
+
+    #[test]
+    fn unreadable_saved_connection_does_not_hide_the_rest() {
+        let entries = serde_json::json!({
+            "old": {
+                "id": "old", "name": "Older", "engine": "postgres", "host": "db", "port": 5432,
+                "database": "app", "user": "me", "connectedAt": "100"
+            },
+            "broken": { "id": "broken", "name": "Missing fields" },
+            "new": {
+                "id": "new", "name": "Newer", "engine": "postgres", "host": "db", "port": 5432,
+                "database": "app", "user": "me", "connectedAt": "200"
+            }
+        });
+        let serde_json::Value::Object(entries) = entries else { unreachable!() };
+
+        let names: Vec<String> = super::connection_summaries(entries)
+            .into_iter()
+            .map(|summary| summary.name)
+            .collect();
+        assert_eq!(names, ["Newer", "Older"]);
     }
 }
