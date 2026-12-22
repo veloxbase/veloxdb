@@ -29,6 +29,7 @@ describe('AI provider catalog', () => {
     expect(inferAiProvider('https://api.anthropic.com/v1')).toBe('anthropic')
     expect(inferAiProvider('')).toBe('openrouter')
     expect(inferAiProvider('http://127.0.0.1:1234/v1')).toBe('lmstudio')
+    expect(inferAiProvider('http://127.0.0.1:8000/v1')).toBe('rapidmlx')
   })
 })
 

@@ -18,6 +18,7 @@ export type AiProviderId =
   | 'openrouter'
   | 'ollama'
   | 'lmstudio'
+  | 'rapidmlx'
   | 'custom'
 
 export type AiModelOption = {
@@ -158,6 +159,15 @@ export const AI_PROVIDERS: AiProvider[] = [
     id: 'lmstudio',
     label: 'LM Studio (local)',
     baseUrl: 'http://localhost:1234/v1',
+    requiresKey: false,
+    keyPlaceholder: 'Not needed',
+    local: true,
+    models: [],
+  },
+  {
+    id: 'rapidmlx',
+    label: 'Rapid-MLX (local)',
+    baseUrl: 'http://127.0.0.1:8000/v1',
     requiresKey: false,
     keyPlaceholder: 'Not needed',
     local: true,
