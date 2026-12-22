@@ -107,7 +107,7 @@ pub fn delete_ssh_passphrase(connection_id: &str) -> Result<(), String> {
 /// example a connection password, whose account is the connection id).
 const AI_PROVIDERS: &[&str] = &[
     "openrouter", "openai", "anthropic", "deepseek", "gemini", "groq", "mistral",
-    "xai", "ollama", "lmstudio", "custom",
+    "xai", "ollama", "lmstudio", "rapidmlx", "custom",
 ];
 
 fn ai_key_account(provider: &str) -> Result<String, String> {

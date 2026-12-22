@@ -86,7 +86,7 @@ Pick a provider in **Settings → Veloxy** and paste your key (stored in the OS 
 | Provider | Notes |
 |----------|-------|
 | DeepSeek (default), OpenAI, Anthropic (Claude), Google Gemini, Groq, Mistral, xAI (Grok), OpenRouter | Hosted, your own API key |
-| Ollama, LM Studio | Local models, no key |
+| Ollama, LM Studio, Rapid-MLX (Apple Silicon) | Local models, no key |
 | Custom | Any OpenAI-compatible endpoint (vLLM, LiteLLM, a proxy, ...) |
 
 AI requests go straight from the app to the provider you choose. Nothing passes through a VeloxDB server.
