@@ -24,6 +24,10 @@
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey?style=flat-square" alt="Platforms">
 </p>
 
+<p align="center">
+  <img src="assets/hero.png" alt="VeloxDB — a fast, memory-efficient PostgreSQL desktop client. Monaco-powered SQL editor, virtual-scrolled results grid, schema sidebar, and a visual ER diagram. Local-first; no cloud, no proxies, no telemetry. Built with Rust + Tauri 2 and React 19, for macOS, Linux, and Windows.">
+</p>
+
 ---
 
 **VeloxDB** is an **AI-native, fast, developer-focused** desktop client supporting **13 database engines**: **PostgreSQL, MySQL, SQLite, DuckDB, MongoDB, Redis, ClickHouse, LibSQL, Turso, ScyllaDB, Apache Cassandra, Microsoft SQL Server, and Azure SQL**. Talk to your data in plain English, query directly with zero cloud middleware, and inspect schemas with zero telemetry. Built with performance and productivity at its core.
