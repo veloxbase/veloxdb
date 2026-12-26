@@ -16,6 +16,7 @@ export type AiProviderId =
   | 'mistral'
   | 'xai'
   | 'openrouter'
+  | 'atlascloud'
   | 'ollama'
   | 'lmstudio'
   | 'rapidmlx'
@@ -141,6 +142,20 @@ export const AI_PROVIDERS: AiProvider[] = [
       { id: 'openai/gpt-4.1-mini', label: 'GPT-4.1 mini' },
       { id: 'anthropic/claude-sonnet-4', label: 'Claude Sonnet 4' },
       { id: 'google/gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+    ],
+  },
+  {
+    id: 'atlascloud',
+    label: 'Atlas Cloud',
+    baseUrl: 'https://api.atlascloud.ai/v1',
+    requiresKey: true,
+    keyPlaceholder: 'API key',
+    keyUrl: 'https://console.atlascloud.ai/api-keys?utm_source=github&utm_medium=link&utm_campaign=veloxdb',
+    models: [
+      { id: 'deepseek-ai/deepseek-v4-flash', label: 'DeepSeek V4 Flash' },
+      { id: 'deepseek-ai/deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+      { id: 'moonshotai/kimi-k3', label: 'Kimi K3' },
+      { id: 'zai-org/glm-5.2', label: 'GLM 5.2' },
     ],
   },
   {

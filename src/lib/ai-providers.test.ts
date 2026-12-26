@@ -27,6 +27,7 @@ describe('AI provider catalog', () => {
   it('infers providers from saved base URLs', () => {
     expect(inferAiProvider('https://api.deepseek.com/v1')).toBe('deepseek')
     expect(inferAiProvider('https://api.anthropic.com/v1')).toBe('anthropic')
+    expect(inferAiProvider('https://api.atlascloud.ai/v1')).toBe('atlascloud')
     expect(inferAiProvider('')).toBe('openrouter')
     expect(inferAiProvider('http://127.0.0.1:1234/v1')).toBe('lmstudio')
     expect(inferAiProvider('http://127.0.0.1:8000/v1')).toBe('rapidmlx')
